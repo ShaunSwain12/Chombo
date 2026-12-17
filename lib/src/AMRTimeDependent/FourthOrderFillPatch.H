@@ -49,11 +49,15 @@ public:
                        /// whether this object is for a fixed time
                        bool                      a_fixedTime = false,
                        /// dimensions that are fixed, not interpolated
-                       Interval                  a_fixedDims = Interval() )
+                       Interval                  a_fixedDims = Interval(),
+                       /// 0: interpolate cell averages; 3, 5, 7: point values
+                       int                       a_pointValuePoints = 0)
   {
+    m_defined = false;
+    m_timeInterpDefined = false;
     define(a_thisDisjointBoxLayout, a_coarserDisjointBoxLayout,
            a_numStates, a_coarseDomain, a_refineCoarse, a_interpRadius,
-           a_fixedTime, a_fixedDims);
+           a_fixedTime, a_fixedDims, a_pointValuePoints);
   }
 
   /// Destructor
@@ -82,7 +86,10 @@ public:
               /// whether this object is for a fixed time
               bool                      a_fixedTime = false,
               /// dimensions that are fixed, not interpolated
-              Interval                  a_fixedDims = Interval() );
+              Interval                  a_fixedDims = Interval(),
+              /// 0: interpolate cell averages (default); 3, 5 or 7: interpolate
+              /// point values with this many points per direction
+              int                       a_pointValuePoints = 0);
 
   /// Interpolate in time and space.
   /**
@@ -186,6 +193,15 @@ protected:
 
   /// coarsened ghost cells of fine patches
   LayoutData<IntVectSet> m_coarsenedGhosts;
+
+  /// m_coarsenedGhosts as a list of disjoint boxes (a few slabs per patch)
+  LayoutData< Vector<Box> > m_coarsenedGhostBoxes;
+
+  /// whether a patch has any coarsened ghost cells to fill
+  LayoutData<int> m_hasCoarsenedGhosts;
+
+  /// Copier from m_coarseLayout to the ghosted coarsened fine layout, for fixed-time fillInterp
+  Copier m_coarseToCoarsenedCopier;
 
   /// interpolator in time
   TimeInterpolatorRK4 m_timeInterpolator;

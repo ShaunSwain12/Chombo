@@ -54,6 +54,22 @@ public:
               /// layers of ghost cells to be filled in on the coarsened layout at this level
               const int&                a_ghosts);
 
+  /// Restrict the work to some patches.
+  /**
+     a_active has one entry per local patch of this level's (coarsened)
+     layout, in DataIterator order.  Patches with a_active = 0 are skipped
+     by saveInitialSoln(), saveRHS(), interpolate() and intermediate(), so
+     their data are not meaningful: use this only for patches whose data
+     are never read, e.g. patches with no coarse-fine ghost cells.
+     Once this has been called, saveRHS() no longer exchanges the Taylor
+     coefficients between patches.  The exchange copies values that the
+     copy from the coarse level has already put in every ghost cell that it
+     can reach, so it does not change them, but it would spread the
+     meaningless data of skipped patches.
+     Must be called after define(), on all ranks.
+   */
+  void setActivePatches(const Vector<int>& a_active);
+
   /// Set coarse timestep.
   void setDt(const Real&  a_dt);
 
@@ -168,6 +184,12 @@ protected:
 
   /// define() has been called
   bool m_defined;
+
+  /// per local patch (DataIterator order): 0 to skip it
+  Vector<int> m_active;
+
+  /// whether setActivePatches() has been called
+  bool m_restrictedPatches;
 
 private:
 

@@ -11,12 +11,34 @@
 // #include <cstdio>
 
 #include "FourthOrderFineInterp.H"
+#include <algorithm>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "NamespaceHeader.H"
+
+// Number of chunks to split a_numComp components into, so that
+// a_numBoxes * chunks gives every OpenMP thread several tasks even when a
+// rank holds fewer patches than threads.
+static int fourthOrderFineInterpCompChunks(int a_numBoxes, int a_numComp)
+{
+  int nthreads = 1;
+#ifdef _OPENMP
+  nthreads = omp_get_max_threads();
+#endif
+  if (nthreads <= 1 || a_numBoxes <= 0 || a_numComp <= 1)
+    {
+      return 1;
+    }
+  int chunks = (4 * nthreads + a_numBoxes - 1) / a_numBoxes;
+  return std::max(1, std::min(chunks, a_numComp));
+}
 //////////////////////////////////////////////////////////////////////////////
 // Constructor - set up some defaults
 FourthOrderFineInterp::FourthOrderFineInterp()
 {
   m_defined = false;
+  m_pointValuePoints = 0;
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -39,9 +61,13 @@ void FourthOrderFineInterp::define(/// layout at this level
                                    /// width of coarse ghost cell layer with fine cells to be filled in
                                    const int&                a_coarseGhostsFill,
                                    /// dimensions that are fixed, not interpolated
-                                   Interval                  a_fixedDims)
+                                   Interval                  a_fixedDims,
+                                   /// 0: cell averages; 3, 5, 7: point values
+                                   int                       a_pointValuePoints)
 {
+  CH_TIME("FourthOrderFineInterp::define");
   // Cache data
+  m_pointValuePoints = a_pointValuePoints;
   m_domain = a_domain;
   m_refineCoarse = a_refineCoarse;
   m_numStates = a_numStates;
@@ -64,6 +90,10 @@ void FourthOrderFineInterp::define(/// layout at this level
 
   m_maxStencilDist = 2;
   m_patchInterp.define(m_domain, m_refineCoarse, m_maxStencilDist, m_fixedDims);
+  if (m_pointValuePoints > 0)
+    {
+      m_patchInterp.definePointValues(m_pointValuePoints);
+    }
 
   // Now find m_stencilHere:
   // For each coarse cell whose fine cells will be filled in,
@@ -86,8 +116,10 @@ void FourthOrderFineInterp::define(/// layout at this level
 
   // layers of ghost cells needed to interpolate to fine data,
   // which have m_coarseGhostsFill layers of ghost cells
-  m_ghostVect = (m_coarseGhostsFill + m_maxStencilDist) * interpUnit;
-  m_ghostVect = 4*IntVect::Unit;
+  // (was hard-wired to 4, enough for the default stencil radius 2 and
+  // m_coarseGhostsFill <= 2; wider point-value stencils need more)
+  const int ghosts = std::max(4, m_coarseGhostsFill + m_patchInterp.stencilRadius());
+  m_ghostVect = ghosts * IntVect::Unit;
   // used only in interpToFine function
   m_coarseData.define(m_layoutCoarsened, m_numStates, m_ghostVect);
 
@@ -134,21 +166,43 @@ void FourthOrderFineInterp::interpToFine(
                                          /// coarse solution
                                          const LevelData<FArrayBox>&   a_coarse)
 {
+  CH_TIME("FourthOrderFineInterp::interpToFine");
   CH_assert(m_defined);
 
   // Simple copyTo also fills in ghost cells of m_coarseData.
-  a_coarse.copyTo(m_coarseData);
+  {
+    CH_TIME("FourthOrderFineInterp::interpToFine::copyTo");
+    a_coarse.copyTo(m_coarseData);
+  }
 
+  // Thread over (patch, component chunk) pairs.
   DataIterator dit = m_layoutCoarsened.dataIterator();
-  for (dit.begin(); dit.ok(); ++dit)
+  const int nbox = dit.size();
+  const int ncomp = m_numStates;
+  const int nchunk = fourthOrderFineInterpCompChunks(nbox, ncomp);
+#pragma omp parallel for schedule(dynamic)
+  for (int itask = 0; itask < nbox * nchunk; itask++)
     {
-      const Box& coarseBox = m_layoutCoarsened[dit];
-      const FArrayBox& coarseFab = m_coarseData[dit];
-      const BaseFab<IntVect>& stencilHereFab = m_stencilHere[dit];
-      FArrayBox& fineFab = a_fine[dit];
-
-      m_patchInterp.setCoarseBox(coarseBox);
-      m_patchInterp.interpToFine(fineFab, coarseFab, stencilHereFab);
+      const int ibox = itask / nchunk;
+      const int ichunk = itask % nchunk;
+      const int comp0 = (ichunk * ncomp) / nchunk;
+      const int comp1 = ((ichunk + 1) * ncomp) / nchunk;
+      if (comp1 <= comp0) continue;
+      const DataIndex dind = dit[ibox];
+      const Box& coarseBox = m_layoutCoarsened[dind];
+      const FArrayBox& coarseFab = m_coarseData[dind];
+      FArrayBox& fineFab = a_fine[dind];
+      if (m_pointValuePoints > 0)
+        {
+          m_patchInterp.interpPointValues(fineFab, coarseFab, coarseBox,
+                                          comp0, comp0, comp1 - comp0);
+        }
+      else
+        {
+          const BaseFab<IntVect>& stencilHereFab = m_stencilHere[dind];
+          m_patchInterp.interpToFine(fineFab, coarseFab, stencilHereFab,
+                                     coarseBox, comp0, comp0, comp1 - comp0);
+        }
     }
 }
 
@@ -219,5 +273,41 @@ void FourthOrderFineInterp::interpOnPatch(
   // not needed
   // m_patchInterp.setCoarseBox(coarseBox);
   m_patchInterp.interpToFine(a_fine, a_coarse, stencilHereFab, a_ivs);
+}
+
+
+//////////////////////////////////////////////////////////////////////////////
+void FourthOrderFineInterp::interpOnPatch(
+                                          /// interpolated solution on this level
+                                          FArrayBox&            a_fine,
+                                          /// coarse solution
+                                          const FArrayBox&      a_coarse,
+                                          /// index
+                                          const DataIndex&      a_dind,
+                                          /// we fill in fine cells within these coarse boxes
+                                          const Vector<Box>&    a_coarseBoxes,
+                                          int                   a_srcComp,
+                                          int                   a_dstComp,
+                                          int                   a_numComp) const
+{
+  CH_assert(m_defined);
+  if (m_pointValuePoints > 0)
+    {
+      for (int ib = 0; ib < a_coarseBoxes.size(); ib++)
+        {
+          m_patchInterp.interpPointValues(a_fine, a_coarse, a_coarseBoxes[ib],
+                                          a_srcComp, a_dstComp, a_numComp);
+        }
+    }
+  else
+    {
+      const BaseFab<IntVect>& stencilHereFab = m_stencilHere[a_dind];
+      for (int ib = 0; ib < a_coarseBoxes.size(); ib++)
+        {
+          m_patchInterp.interpToFine(a_fine, a_coarse, stencilHereFab,
+                                     a_coarseBoxes[ib],
+                                     a_srcComp, a_dstComp, a_numComp);
+        }
+    }
 }
 #include "NamespaceFooter.H"

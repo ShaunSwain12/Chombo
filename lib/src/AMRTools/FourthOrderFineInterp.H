@@ -53,7 +53,17 @@ public:
               /// number of coarse ghost cells
               const int&                a_coarseGhostsFill = 0,
               /// dimensions that are fixed, not interpolated
-              Interval                  a_fixedDims = Interval() );
+              Interval                  a_fixedDims = Interval(),
+              /// 0: interpolate cell averages (default); 3, 5 or 7: interpolate
+              /// point values with this many points per direction (see
+              /// FourthOrderPatchInterp::definePointValues)
+              int                       a_pointValuePoints = 0);
+
+  /// Number of points per direction of point-value interpolation (0: cell averages).
+  int pointValuePoints() const
+  {
+    return m_pointValuePoints;
+  }
 
   /// return stencil indices
   /**
@@ -145,6 +155,26 @@ public:
                      /// we fill in fine cells within these coarse cells
                      const IntVectSet&     a_ivs);
 
+  /**
+     Interpolate in space to a_fine from a_coarse, where both are related to
+     index a_dind, to the fine cells within the coarse boxes a_coarseBoxes,
+     on a component range.  Uses the point-value or the cell-average stencils
+     as set in define().  Thread safe, so it can be called concurrently for
+     different patches or component ranges.
+  */
+  void interpOnPatch(
+                     /// interpolated solution on this level
+                     FArrayBox&            a_fine,
+                     /// coarse solution
+                     const FArrayBox&      a_coarse,
+                     /// index
+                     const DataIndex&      a_dind,
+                     /// we fill in fine cells within these coarse boxes
+                     const Vector<Box>&    a_coarseBoxes,
+                     int                   a_srcComp,
+                     int                   a_dstComp,
+                     int                   a_numComp) const;
+
 protected:
 
   /// Box layout for this level
@@ -185,6 +215,9 @@ protected:
 
   /// number of layers of ghost cells at the coarser level whose fine cells are to be filled in
   int m_coarseGhostsFill;
+
+  /// points per direction for point-value interpolation (0: cell averages)
+  int m_pointValuePoints;
 
   /// define() has been called
   bool m_defined;

@@ -87,7 +87,80 @@ public:
                             /// we fill in fine cells within these coarse cells
                             const IntVectSet&         a_ivs);
 
+  /// Interpolate in space, on a component range, within one coarse box.
+  /**
+     Same as the default (cell-average) interpToFine(), for the fine cells of
+     a_fine within the coarse cells of a_coarseBox, on components
+     [a_srcComp, a_srcComp+a_numComp) of a_coarse into
+     [a_dstComp, a_dstComp+a_numComp) of a_fine.
+     Does not use or change m_coarseBox, so it can be called concurrently.
+   */
+  void interpToFine(/// interpolated solution on this level
+                    FArrayBox&                a_fine,
+                    /// coarse solution
+                    const FArrayBox&          a_coarse,
+                    /// stencils
+                    const BaseFab<IntVect>&   a_stencils,
+                    /// we fill in fine cells within these coarse cells
+                    const Box&                a_coarseBox,
+                    int                       a_srcComp,
+                    int                       a_dstComp,
+                    int                       a_numComp) const;
+
+  /// Switch to interpolation of point values.
+  /**
+     GRChombo and similar finite-difference codes store point values at cell
+     centres, not cell averages.  The default stencils are exact for
+     polynomials of degree 3 in the cell-average sense, which makes them
+     only second order for point values (error -h^2/8 Laplacian(u) at
+     refinement ratio 2).  With a_points = 3, 5 or 7 this object instead
+     interpolates point values with a tensor product of a_points-point
+     centred Lagrange polynomials (order a_points), shifted inside the
+     domain at non-periodic boundaries.  a_points = 0 restores the default.
+     Requires a_fixedDims to be empty.
+   */
+  void definePointValues(int a_points);
+
+  /// Number of points per direction of the point-value stencil, 0 if unused.
+  int pointValuePoints() const
+  {
+    return m_pvPoints;
+  }
+
+  /// Half-width of the coarse stencil (in coarse cells).
+  int stencilRadius() const
+  {
+    return (m_pvPoints > 0) ? m_pvPoints / 2 : m_maxStencilDist;
+  }
+
+  /// Interpolate point values in space within one coarse box.
+  /**
+     Fills the fine cells of a_fine that lie in refine(a_coarseRegion), on
+     components [a_dstComp, a_dstComp+a_numComp), from components
+     [a_srcComp, a_srcComp+a_numComp) of a_coarse, by tensor-product
+     Lagrange interpolation, done as SpaceDim one-dimensional passes.
+     The result at each fine cell does not depend on a_coarseRegion, so it
+     is the same for any decomposition of the region into boxes.
+     Requires definePointValues() with a_points > 0.  Thread safe.
+   */
+  void interpPointValues(/// interpolated solution on this level
+                         FArrayBox&                a_fine,
+                         /// coarse solution
+                         const FArrayBox&          a_coarse,
+                         /// we fill in fine cells within these coarse cells
+                         const Box&                a_coarseRegion,
+                         int                       a_srcComp,
+                         int                       a_dstComp,
+                         int                       a_numComp) const;
+
 protected:
+
+  /// number of points per direction for point-value interpolation (0: not used)
+  int m_pvPoints;
+
+  /// Lagrange weights, index ((q * m_pvPoints + (shift + m_pvPoints/2)) * m_pvPoints + k)
+  /// for fine offset q in 0:m_refineCoarse-1 and stencil shift in -m_pvPoints/2:m_pvPoints/2
+  Vector<Real> m_pvWeights;
 
   /// all possible stencils, on (-m_maxStencilDist:+m_maxStencilDist)^SpaceDim
   BaseFab<FourthOrderInterpStencil*> m_stencils;

@@ -231,6 +231,21 @@ void FourthOrderInterpStencil::fillFine(
                                         const IntVect&     a_coarseDataCell,
                                         const IntVect&     a_coarseToFineOffset) const
 {
+  // All components; the coarse and fine component indices coincide.
+  fillFine(a_fineFab, a_coarseFab, a_coarseDataCell,
+           0, 0, a_fineFab.nComp(), a_coarseToFineOffset);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+void FourthOrderInterpStencil::fillFine(
+                                        FArrayBox&         a_fineFab,
+                                        const FArrayBox&   a_coarseFab,
+                                        const IntVect&     a_coarseDataCell,
+                                        int                a_srcComp,
+                                        int                a_dstComp,
+                                        int                a_numComp,
+                                        const IntVect&     a_coarseToFineOffset) const
+{
   CH_assert(m_defined);
   // This function fills the fine cells inside a_coarseDataCell
   // with interpolated data from a_coarseFab.
@@ -249,33 +264,90 @@ void FourthOrderInterpStencil::fillFine(
   Box shiftedFineBox(a_fineFab.box());
   shiftedFineBox.shift(-fineBase);
   shiftedFineBox &= m_baseFineBox; // intersect with [0:nref-1]^D or slice
+  if (shiftedFineBox.isEmpty())
+    {
+      return;
+    }
 
   // Fill in a_fineFab(shiftedFineBox + fineBase)
   // using a_coarseFab(a_coarseDataCell + m_coarseBaseIndices)
   // and stencil coefficients in m_coarseToFineFab(shiftedFineBox).
+  // Same sums, in the same order, as the original BaseFab-indexed loop, but
+  // with the linear offsets computed once per coarse cell.
 
-  // Note that shiftedFineBox is contained in
-  // m_baseFineBox == (IntVect::Zero, (m_refineCoarse - 1) * interpUnit).
-
-#pragma omp parallel for
-  for (int icomp = 0; icomp < a_fineFab.nComp(); icomp++)
+  // Linear offsets of the coarse stencil cells in a_coarseFab.
+  const int maxStencil = 128;
+  if (m_stencilSize > maxStencil)
     {
-      for (BoxIterator bit(shiftedFineBox); bit.ok(); ++bit)
+      MayDay::Error("FourthOrderInterpStencil::fillFine: stencil too large");
+    }
+  long coarseOffsets[maxStencil];
+  {
+    const Box& cbox = a_coarseFab.box();
+    for (int inbr = 0; inbr < m_stencilSize; inbr++)
+      {
+        IntVect ivCoarse = a_coarseDataCell + m_coarseBaseIndices[inbr];
+        CH_assert(cbox.contains(ivCoarse));
+        long off = 0;
+        long stride = 1;
+        for (int idir = 0; idir < SpaceDim; idir++)
+          {
+            off += (ivCoarse[idir] - cbox.smallEnd(idir)) * stride;
+            stride *= cbox.size(idir);
+          }
+        coarseOffsets[inbr] = off;
+      }
+  }
+
+  // Linear offsets of the fine cells in a_fineFab and in m_coarseToFineFab.
+  const int maxFine = 512; // refinement ratio up to 8 in 3D
+  const int numFine = shiftedFineBox.numPts();
+  if (numFine > maxFine)
+    {
+      MayDay::Error("FourthOrderInterpStencil::fillFine: refinement ratio too large");
+    }
+  long fineOffsets[maxFine];
+  long coeffOffsets[maxFine];
+  {
+    const Box& fbox = a_fineFab.box();
+    const Box& sbox = m_coarseToFineFab.box();
+    int ifine = 0;
+    for (BoxIterator bit(shiftedFineBox); bit.ok(); ++bit)
+      {
+        const IntVect ivFine = bit();
+        const IntVect ivFab = fineBase + ivFine;
+        long foff = 0, fstride = 1;
+        long soff = 0, sstride = 1;
+        for (int idir = 0; idir < SpaceDim; idir++)
+          {
+            foff += (ivFab[idir] - fbox.smallEnd(idir)) * fstride;
+            fstride *= fbox.size(idir);
+            soff += (ivFine[idir] - sbox.smallEnd(idir)) * sstride;
+            sstride *= sbox.size(idir);
+          }
+        fineOffsets[ifine] = foff;
+        coeffOffsets[ifine] = soff;
+        ifine++;
+      }
+  }
+  const long coeffCompStride = m_coarseToFineFab.box().numPts();
+  const Real* const coeffs = m_coarseToFineFab.dataPtr(0);
+
+  for (int icomp = 0; icomp < a_numComp; icomp++)
+    {
+      const Real* const coarse = a_coarseFab.dataPtr(a_srcComp + icomp);
+      Real* const fine = a_fineFab.dataPtr(a_dstComp + icomp);
+      for (int ifine = 0; ifine < numFine; ifine++)
         {
-          IntVect ivFine = bit();
+          const Real* const c = coeffs + coeffOffsets[ifine];
           Real val = 0.;
           for (int inbr = 0; inbr < m_stencilSize; inbr++)
             {
-              IntVect ivCoarse = a_coarseDataCell + m_coarseBaseIndices[inbr];
-              val +=
-                m_coarseToFineFab(ivFine, inbr) * a_coarseFab(ivCoarse, icomp);
+              val += c[inbr * coeffCompStride] * coarse[coarseOffsets[inbr]];
             }
-          a_fineFab(fineBase + ivFine, icomp) = val;
+          fine[fineOffsets[ifine]] = val;
         }
     }
-
-  // dummy statement in order to get around gdb bug
-  int dummy_unused = 0; dummy_unused++;
 }
 
 

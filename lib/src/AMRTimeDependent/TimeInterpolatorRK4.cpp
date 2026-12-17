@@ -11,13 +11,33 @@
 // #include <cstdio>
 
 #include "TimeInterpolatorRK4.H"
+#include <algorithm>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "NamespaceHeader.H"
+
+// Number of component chunks so that every OpenMP thread gets several tasks.
+static int timeInterpolatorRK4CompChunks(int a_numBoxes, int a_numComp)
+{
+  int nthreads = 1;
+#ifdef _OPENMP
+  nthreads = omp_get_max_threads();
+#endif
+  if (nthreads <= 1 || a_numBoxes <= 0 || a_numComp <= 1)
+    {
+      return 1;
+    }
+  int chunks = (4 * nthreads + a_numBoxes - 1) / a_numBoxes;
+  return std::max(1, std::min(chunks, a_numComp));
+}
 
 //////////////////////////////////////////////////////////////////////////////
 // Constructor - set up some defaults
 TimeInterpolatorRK4::TimeInterpolatorRK4()
 {
   m_defined = false;
+  m_restrictedPatches = false;
   resetData();
 }
 
@@ -44,6 +64,7 @@ void TimeInterpolatorRK4::define(/// layout at this level
                                  /// layers of ghost cells to be filled in on the coarsened layout at this level
                                  const int&                a_ghosts)
 {
+  CH_TIME("TimeInterpolatorRK4::define");
   // Cache data
   m_refineCoarse = a_refineCoarse;
   m_coarseDomain = coarsen(a_domain, m_refineCoarse);
@@ -65,8 +86,27 @@ void TimeInterpolatorRK4::define(/// layout at this level
 
   m_copier.define(m_coarseLayout, m_thisCoarsenedLayout,
                   m_coarseDomain, m_ghostVect);
+
+  // all patches active
+  m_active.resize(m_thisCoarsenedLayout.dataIterator().size());
+  for (int i = 0; i < m_active.size(); i++)
+    {
+      m_active[i] = 1;
+    }
+  m_restrictedPatches = false;
+
   // Everything is defined now.
   m_defined = true;
+}
+
+
+//////////////////////////////////////////////////////////////////////////////
+void TimeInterpolatorRK4::setActivePatches(const Vector<int>& a_active)
+{
+  CH_assert(m_defined);
+  CH_assert(a_active.size() == m_thisCoarsenedLayout.dataIterator().size());
+  m_active = a_active;
+  m_restrictedPatches = true;
 }
 
 
@@ -90,6 +130,7 @@ void TimeInterpolatorRK4::setDt(const Real&  a_dt)
 //////////////////////////////////////////////////////////////////////////////
 void TimeInterpolatorRK4::saveInitialSoln(const LevelData<FArrayBox>&   a_soln)
 {
+  CH_TIME("TimeInterpRK4::saveInitialSoln");
   CH_assert(m_defined);
   CH_assert(m_gotDt);
   CH_assert(!m_gotInitialSoln);
@@ -97,9 +138,12 @@ void TimeInterpolatorRK4::saveInitialSoln(const LevelData<FArrayBox>&   a_soln)
 
   // First zero out taylorFab.
   DataIterator dit = m_taylorCoeffs.dataIterator();
-  for (dit.begin(); dit.ok(); ++dit)
+  const int nbox = dit.size();
+#pragma omp parallel for schedule(dynamic)
+  for (int ibox = 0; ibox < nbox; ibox++)
     {
-      FArrayBox& taylorFab = m_taylorCoeffs[dit];
+      if (!m_active[ibox]) continue;
+      FArrayBox& taylorFab = m_taylorCoeffs[dit[ibox]];
       taylorFab.setVal(0.);
     }
 
@@ -115,6 +159,7 @@ void TimeInterpolatorRK4::saveInitialSoln(const LevelData<FArrayBox>&   a_soln)
 //////////////////////////////////////////////////////////////////////////////
 void TimeInterpolatorRK4::saveRHS(const LevelData<FArrayBox>&   a_rhs)
 {
+  CH_TIME("TimeInterpRK4::saveRHS");
   CH_assert(m_defined);
   CH_assert(m_gotDt);
   CH_assert(m_gotInitialSoln);
@@ -125,13 +170,28 @@ void TimeInterpolatorRK4::saveRHS(const LevelData<FArrayBox>&   a_rhs)
 
   // a_rhs is on the coarse layout;
   // m_rhsCopy is on the coarsened fine layout.
-  a_rhs.copyTo(m_rhsCopy, m_copier);
+  {
+    CH_TIME("TimeInterpRK4::saveRHS::copyTo");
+    a_rhs.copyTo(m_rhsCopy, m_copier);
+  }
 
+  // Same FArrayBox operations as before, threaded over
+  // (patch, component chunk) pairs.
   DataIterator dit = m_rhsCopy.dataIterator();
-  for (dit.begin(); dit.ok(); ++dit)
+  const int nbox = dit.size();
+  const int nchunk = timeInterpolatorRK4CompChunks(nbox, m_numStates);
+#pragma omp parallel for schedule(dynamic)
+  for (int itask = 0; itask < nbox * nchunk; itask++)
     {
-      const FArrayBox& rhsCopyFab = m_rhsCopy[dit];
-      FArrayBox& taylorFab = m_taylorCoeffs[dit];
+      const int ibox = itask / nchunk;
+      if (!m_active[ibox]) continue;
+      const int ichunk = itask % nchunk;
+      const int comp0 = (ichunk * m_numStates) / nchunk;
+      const int ncomp = ((ichunk + 1) * m_numStates) / nchunk - comp0;
+      if (ncomp <= 0) continue;
+      const DataIndex dind = dit[ibox];
+      const FArrayBox& rhsCopyFab = m_rhsCopy[dind];
+      FArrayBox& taylorFab = m_taylorCoeffs[dind];
 
       for (int ind = 0; ind < m_numCoeffs; ind++)
         {
@@ -140,29 +200,33 @@ void TimeInterpolatorRK4::saveRHS(const LevelData<FArrayBox>&   a_rhs)
             {
               taylorFab.plus(rhsCopyFab,
                              multFactor, // multiply rhsCopyFab by this
-                             0, // start rhsCopyFab component
-                             ind * m_numStates, // start taylorFab component
-                             m_numStates); // number of components
+                             comp0, // start rhsCopyFab component
+                             ind * m_numStates + comp0, // start taylorFab component
+                             ncomp); // number of components
             }
         }
       // These are for getting to RK4 intermediates:
       // diff12 = m_dt * (rhs[2] - rhs[1])
       if (m_countRHS == 1)
         {
-          FArrayBox& diff12Fab = m_diff12[dit];
-          diff12Fab.copy(rhsCopyFab);
+          FArrayBox& diff12Fab = m_diff12[dind];
+          diff12Fab.copy(rhsCopyFab, comp0, comp0, ncomp);
         }
       if (m_countRHS == 2)
         {
-          FArrayBox& diff12Fab = m_diff12[dit];
-          diff12Fab -= rhsCopyFab;
-          diff12Fab *= -m_dt;
+          FArrayBox& diff12Fab = m_diff12[dind];
+          diff12Fab.minus(rhsCopyFab, comp0, comp0, ncomp);
+          diff12Fab.mult(-m_dt, comp0, ncomp);
         }
     }
   m_countRHS++;
   if (m_countRHS == 4)
     {
-      m_taylorCoeffs.exchange();
+      if (!m_restrictedPatches)
+        {
+          CH_TIME("TimeInterpRK4::saveRHS::exchange");
+          m_taylorCoeffs.exchange();
+        }
       m_gotFullTaylorPoly = true;
     }
 }
@@ -176,6 +240,7 @@ void TimeInterpolatorRK4::interpolate(/// interpolated solution on this level co
                                       /// interval of a_U to fill in
                                       const Interval&         a_intvl)
 {
+  CH_TIME("TimeInterpRK4::interpolate");
   CH_assert(m_defined);
   CH_assert(m_gotFullTaylorPoly);
   CH_assert(a_U.nComp() == m_numStates);
@@ -194,8 +259,10 @@ void TimeInterpolatorRK4::interpolate(/// interpolated solution on this level co
     }
 
   DataIterator dit = UComp.dataIterator();
-  for (dit.begin(); dit.ok(); ++dit)
+  int ibox = 0;
+  for (dit.begin(); dit.ok(); ++dit, ++ibox)
     {
+      if (!m_active[ibox]) continue;
       FArrayBox& UFab = UComp[dit];
       const FArrayBox& taylorFab = m_taylorCoeffs[dit];
 
@@ -279,6 +346,7 @@ void TimeInterpolatorRK4::intermediate(/// intermediate RK4 solution on this lev
                                        /// interval of a_U to fill in
                                        const Interval&         a_intvl) const
 {
+  CH_TIME("TimeInterpRK4::intermediate");
   CH_assert(m_defined);
   CH_assert(m_gotFullTaylorPoly);
   CH_assert(a_U.nComp() == m_numStates);
@@ -314,56 +382,61 @@ void TimeInterpolatorRK4::intermediate(/// intermediate RK4 solution on this lev
       intermCoeffs[1] = 0.5*rinv + a_timeInterpCoeff;
       intermCoeffs[2] = 0.5*rinv*rinv + a_timeInterpCoeff * (rinv + a_timeInterpCoeff);
       intermCoeffs[3] = 0.375*rinv*rinv*rinv + a_timeInterpCoeff * (1.5*rinv*rinv + a_timeInterpCoeff * (1.5*rinv + a_timeInterpCoeff));
-      diff12Coeffs = -0.25 * rinv * rinv;
+      // The fine stage-2 value contains -(dt_f^3/16) J J f and
+      // m_diff12 = dt_c (k3 - k2) = (dt_c^3/4) J J f + O(dt_c^4), with
+      // dt_f = rinv * dt_c, so the coefficient is -rinv^3/4.
+      // (It was -rinv^2/4, which made this stage value third order.)
+      diff12Coeffs = -0.25 * rinv * rinv * rinv;
       break;
     case 3:
       intermCoeffs[0] = 1.;
       intermCoeffs[1] = rinv + a_timeInterpCoeff;
       intermCoeffs[2] = rinv*rinv + a_timeInterpCoeff * (2.*rinv + a_timeInterpCoeff);
       intermCoeffs[3] = 0.75*rinv*rinv*rinv + a_timeInterpCoeff * (3.*rinv*rinv + a_timeInterpCoeff * (3.*rinv + a_timeInterpCoeff));
-      diff12Coeffs = 0.5 * rinv * rinv;
+      // +(dt_f^3/8) J J f = (rinv^3/2) m_diff12 (was rinv^2/2)
+      diff12Coeffs = 0.5 * rinv * rinv * rinv;
       break;
     default:
       MayDay::Error("TimeInterpolatorRK4::intermediate must have a_stage in range 0:3");
     }
-  LevelData<FArrayBox> UComp;
-  aliasLevelData(UComp, &a_U, a_intvl);
-
-  // For i in 0:m_numCoeffs-1,
-  // coeffFirst[i] is index of first component of m_taylorCoeffs
-  // that corresponds to a coefficient of t^i.
-  Vector<int> coeffFirst(m_numCoeffs);
-  int intervalLength = a_intvl.size();
-  for (int i = 0; i < m_numCoeffs; i++)
+  // Evaluate a0*c0 + a1*c1 + a2*c2 + a3*c3 + diff12*cd, with c0 = 1, in one
+  // pass, threaded over (patch, component) pairs.  (This used to be five
+  // serial FArrayBox passes, and read m_diff12 from component 0 instead of
+  // a_intvl.begin().)
+  const int intervalLength = a_intvl.size();
+  const int firstComp = a_intvl.begin();
+  const Real c1 = intermCoeffs[1];
+  const Real c2 = intermCoeffs[2];
+  const Real c3 = intermCoeffs[3];
+  const Real cd = diff12Coeffs;
+  DataIterator dit = a_U.dataIterator();
+  const int nbox = dit.size();
+#pragma omp parallel for collapse(2) schedule(dynamic)
+  for (int ibox = 0; ibox < nbox; ibox++)
     {
-      coeffFirst[i] = a_intvl.begin() + i * m_numStates;
-    }
-
-  DataIterator dit = UComp.dataIterator();
-  for (dit.begin(); dit.ok(); ++dit)
-    {
-      FArrayBox& UFab = UComp[dit];
-      const FArrayBox& taylorFab = m_taylorCoeffs[dit];
-
-      // WAS:  Evaluate a0 + a1*t + a2*t^2 + a3*t^3
-      // as a0 + t * (a1 + t * (a2 + t * a3)):
-      // that is, set UFab to
-      // a3, t*a3 + a2, t*(t*a3 + a2) + a1, t*(t*(t*a3 + a2) + a1) * a0.
-
-      // NEW:  Evaluate a0*c0 + a1*c1 + a2*c2 + a3*c3,
-      // where c0, c1, c2, c3 are scalars,
-      // and c0 = intermCoeffs[0] = 1.
-      UFab.copy(taylorFab, coeffFirst[0], 0, intervalLength);
-      for (int ind = 1; ind < 4; ind++)
+      for (int icomp = 0; icomp < intervalLength; icomp++)
         {
-          UFab.plus(taylorFab, intermCoeffs[ind],
-                    coeffFirst[ind], 0, intervalLength);
+          if (!m_active[ibox]) continue;
+          const DataIndex dind = dit[ibox];
+          FArrayBox& UFab = a_U[dind];
+          const FArrayBox& taylorFab = m_taylorCoeffs[dind];
+          const FArrayBox& diff12Fab = m_diff12[dind];
+          CH_assert(UFab.box() == taylorFab.box());
+          const int comp = firstComp + icomp;
+          const long npts = UFab.box().numPts();
+          Real* const U = UFab.dataPtr(comp);
+          const Real* const a0 = taylorFab.dataPtr(comp);
+          const Real* const a1 = taylorFab.dataPtr(comp + m_numStates);
+          const Real* const a2 = taylorFab.dataPtr(comp + 2 * m_numStates);
+          const Real* const a3 = taylorFab.dataPtr(comp + 3 * m_numStates);
+          const Real* const d12 = diff12Fab.dataPtr(comp);
+#pragma omp simd
+          for (long i = 0; i < npts; i++)
+            {
+              U[i] = a0[i] + c1 * a1[i] + c2 * a2[i] + c3 * a3[i] + cd * d12[i];
+            }
         }
-      const FArrayBox& diff12Fab = m_diff12[dit];
-      UFab.plus(diff12Fab, diff12Coeffs, 0, 0, intervalLength);
     }
-  // dummy statement in order to get around gdb bug
-  int dummy_unused = 0; dummy_unused = 0;
 }
 
 

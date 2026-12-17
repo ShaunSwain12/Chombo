@@ -81,6 +81,29 @@ public:
                 /// offset from base coarse cell to coarsened fine cells
                 const IntVect&     a_coarseToFineOffset = IntVect::Zero) const;
 
+  /// Interpolate components [a_srcComp, a_srcComp+a_numComp) of a_coarseFab
+  /// to components [a_dstComp, a_dstComp+a_numComp) of a_fineFab, for the
+  /// fine cells within one coarse cell.
+  /**
+     Same arithmetic, in the same order, as fillFine() above, but on a
+     component range and without an OpenMP region per coarse cell, so that
+     callers can thread over patches and components instead.
+   */
+  void fillFine(/// to fill at m_baseFineBox + m_refineVect*a_coarseDataCell + a_coarseToFineOffset
+                FArrayBox&         a_fineFab,
+                /// coarse data
+                const FArrayBox&   a_coarseFab,
+                /// coarse cell with fine subcells to fill in
+                const IntVect&     a_coarseDataCell,
+                /// first coarse component
+                int                a_srcComp,
+                /// first fine component
+                int                a_dstComp,
+                /// number of components
+                int                a_numComp,
+                /// offset from base coarse cell to coarsened fine cells
+                const IntVect&     a_coarseToFineOffset = IntVect::Zero) const;
+
 protected:
 
   /// refinement ratio
